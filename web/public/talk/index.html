@@ -95,6 +95,11 @@
   input[type=number] { width: 104px; font-family: inherit; font-size: 15px; font-variant-numeric: tabular-nums; color: #fff; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.18); border-radius: 12px; padding: 10px 12px; color-scheme: dark; }
   input[type=number]:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px; }
   #findBtn { margin-top: 8px; }
+  .campus { display: flex; flex-direction: column; align-items: center; gap: 10px; margin: 4px 0 14px; }
+  .campus[hidden], #campusNote[hidden], #campusGbtn[hidden] { display: none; }
+  .campus .chips { margin-bottom: 0; }
+  #campusNote { margin: 0; text-align: center; color: rgba(247,244,237,.75); }
+  #campusNote button { font: inherit; color: #fff; background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
   .age-note { margin: 16px 0 0; max-width: 46ch; font-size: 12.5px; line-height: 1.55; color: rgba(247,244,237,.55); }
   .age-note a { color: rgba(247,244,237,.85); text-underline-offset: 3px; }
   .acc-notice p { margin: 0 0 12px; }
@@ -266,6 +271,15 @@
           <input type="number" id="radiusCustom" min="10" max="20000" step="1" value="10" inputmode="numeric" aria-label="Custom radius in kilometers">
           <span>km</span>
         </span>
+
+        <div id="campusBox" class="campus" hidden>
+          <div class="chips" role="group" aria-label="Who you talk to">
+            <button type="button" class="chip" id="spaceOpen" aria-pressed="true">Anyone</button>
+            <button type="button" class="chip" id="spaceCampus" aria-pressed="false"><span id="campusName">Campus</span> students only</button>
+          </div>
+          <p id="campusNote" class="age-note" role="status" hidden></p>
+          <div id="campusGbtn" hidden></div>
+        </div>
 
         <button id="findBtn" class="btn btn-primary">Start talking</button>
         <p class="age-note">18+ only. By starting, you confirm you are an adult and agree to the <a href="/terms/">Terms</a> and <a href="/privacy/">Privacy Policy</a>.</p>
@@ -666,6 +680,18 @@ function connect() {
       goBackToSearching('We ended that call because the video may break the rules. Looking for someone new...');
     }
 
+    if (msg.type === 'campus_required') {
+      // The server did not accept the sign-in: the session ended, or the account is not a campus one.
+      stopEverything();
+      if (msg.reason === 'signin') account = null;
+      else if (account) account.campus = false;
+      statusEl.textContent = 'Could not start.';
+      showStartError(msg.reason === 'domain'
+        ? 'That account is not a ' + campusName + ' address, so it cannot use the campus space.'
+        : 'Your sign-in expired. Sign in again to use the campus space.');
+      renderCampus();
+    }
+
     if (msg.type === 'banned') {
       banned = true;          // do not keep reconnecting after a ban
       stopEverything();
@@ -892,8 +918,115 @@ function askAboutAccuracy(pos, radiusKm, accKm) {
   accWiden.focus();
 }
 
+// ---- Campus space: only people signed in with a verified campus Google account. The server checks
+// this again on every search, so nothing here is a security boundary, it only guides the person.
+const campusBox = document.getElementById('campusBox');
+const campusNote = document.getElementById('campusNote');
+const campusGbtn = document.getElementById('campusGbtn');
+const spaceOpen = document.getElementById('spaceOpen');
+const spaceCampus = document.getElementById('spaceCampus');
+let space = 'open';        // 'open' or 'campus'
+let campusName = '';       // set when the server has a campus space switched on
+let account = null;        // the signed-in account, or null
+let gisLoaded = false;
+
+async function nhApi(method, path, body) {
+  const res = await fetch(path, {
+    method, credentials: 'same-origin',
+    headers: { 'X-NH': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Something went wrong');
+  return data;
+}
+
+function campusReady() { return !!(account && account.campus); }
+
+function renderCampus() {
+  spaceOpen.setAttribute('aria-pressed', String(space === 'open'));
+  spaceCampus.setAttribute('aria-pressed', String(space === 'campus'));
+  campusGbtn.hidden = true;
+  campusNote.hidden = space !== 'campus';
+  if (space !== 'campus') return;
+  campusNote.textContent = '';
+  if (campusReady()) {
+    campusNote.append('You are verified. You will only be matched with other verified ' + campusName + ' students. ' +
+      'We count searches and call lengths against your account to measure how the campus space is used, never chat or video. ');
+    const out = document.createElement('button');
+    out.type = 'button'; out.textContent = 'Sign out'; out.onclick = campusSignOut;
+    campusNote.append(out);
+  } else if (account) {
+    campusNote.append('That Google account is not a ' + campusName + ' address. ');
+    const out = document.createElement('button');
+    out.type = 'button'; out.textContent = 'Sign out and try another'; out.onclick = campusSignOut;
+    campusNote.append(out);
+  } else {
+    campusNote.append('Sign in with your ' + campusName + ' Google account to prove you belong here.');
+    campusGbtn.hidden = false;
+    loadGoogle();
+  }
+}
+
+function loadGoogle() {
+  if (gisLoaded) return;
+  gisLoaded = true;
+  nhApi('GET', '/auth/config').then((cfg) => {
+    if (!cfg.google_client_id) { campusNote.textContent = 'Sign in is not set up on this server yet.'; return; }
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+    s.onload = () => {
+      google.accounts.id.initialize({
+        client_id: cfg.google_client_id,
+        callback: async (resp) => {
+          try {
+            account = (await nhApi('POST', '/auth/google', { credential: resp.credential })).account;
+            startError.hidden = true;
+            renderCampus();
+          } catch (e) { showStartError(e.message); }
+        },
+      });
+      google.accounts.id.renderButton(campusGbtn, { theme: 'filled_black', size: 'large', shape: 'pill', text: 'signin_with' });
+    };
+    s.onerror = () => { gisLoaded = false; campusNote.textContent = 'Could not load Google sign-in. Check your connection and try again.'; };
+    document.head.appendChild(s);
+  }).catch(() => { gisLoaded = false; });
+}
+
+async function campusSignOut() {
+  try { await nhApi('POST', '/auth/logout'); } catch (e) { /* signing out locally is still right */ }
+  account = null;
+  renderCampus();
+}
+
+function setSpace(next) {
+  if (document.body.classList.contains('active')) return;   // not in the middle of a search or call
+  space = next;
+  startError.hidden = true;
+  renderCampus();
+}
+spaceOpen.onclick = () => setSpace('open');
+spaceCampus.onclick = () => setSpace('campus');
+
+(async () => {
+  try {
+    const cfg = await nhApi('GET', '/auth/config');
+    if (!cfg.campus) return;
+    campusName = cfg.campus.name;
+    document.getElementById('campusName').textContent = campusName;
+    try { account = (await nhApi('GET', '/auth/me')).account; } catch (e) { account = null; }
+    campusBox.hidden = false;
+    renderCampus();
+  } catch (e) { /* no campus space, the page works as before */ }
+})();
+
 findBtn.onclick = () => {
   startError.hidden = true;
+  if (space === 'campus' && !campusReady()) {
+    showStartError('Sign in with your ' + campusName + ' Google account first, or switch to Anyone.');
+    renderCampus();
+    return;
+  }
   hideAccNotice();
   if (window.isSecureContext === false) {
     showStartError(INSECURE_MESSAGE);
@@ -949,6 +1082,7 @@ async function startSearch(pos, radiusKm) {
   const accuracyM = Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null;
   lastSearch = {
     lat: pos.coords.latitude, lon: pos.coords.longitude, radius_km: radiusKm,
+    ...(space === 'campus' ? { space: 'campus' } : {}),
     ...(accuracyM === null ? {} : { accuracy_m: accuracyM }),
   };
   diag.accuracyM = pos.coords.accuracy;

@@ -18,6 +18,9 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import accounts
+import pilot
+
 # Set these once you sign up with a TURN provider (e.g. metered.ca). Until
 # then this endpoint just returns Google's public STUN server, which is
 # enough for P2P to work on most home/office networks but will fail behind
@@ -77,6 +80,7 @@ BAN_SALT = os.environ.get("BAN_SALT", "dev-only-change-me")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN")
 
 WAITING_GEO_KEY = "waiting:geo"        # geo set: user_id -> (lon, lat)
+CAMPUS_GEO_KEY = "waiting:geo:campus"  # same, for verified campus accounts only. The two pools never mix
 WAITING_META_PREFIX = "waiting:meta:"  # hash per user_id: radius_km, joined_at
 ROOM_PREFIX = "room:"                  # user_id -> peer_id while paired
 RECENT_PREFIX = "recent:"              # user_id -> set of peers they just skipped or left
@@ -203,7 +207,7 @@ async def clear_stale_state():
     or redeploy (people 'waiting', rooms) belongs to connections that no longer
     exist, and would otherwise get matched with real users and go nowhere. Bans,
     reports and flag counts are deliberately left alone."""
-    await redis_client.delete(WAITING_GEO_KEY)
+    await redis_client.delete(WAITING_GEO_KEY, CAMPUS_GEO_KEY)
     for prefix in (WAITING_META_PREFIX, ROOM_PREFIX):
         async for key in redis_client.scan_iter(match=prefix + "*", count=500):
             await redis_client.delete(key)
@@ -229,8 +233,13 @@ async def shutdown():
         await redis_client.close()
 
 
+def pool_key_for(user_id: str) -> str:
+    return CAMPUS_GEO_KEY if identities.get(user_id, {}).get("campus") else WAITING_GEO_KEY
+
+
 async def remove_from_pool(user_id: str):
     await redis_client.zrem(WAITING_GEO_KEY, user_id)
+    await redis_client.zrem(CAMPUS_GEO_KEY, user_id)
     await redis_client.delete(WAITING_META_PREFIX + user_id)
 
 
@@ -271,8 +280,8 @@ def clamp_radius(value) -> float:
     return max(float(MIN_RADIUS_KM), min(float(MAX_RADIUS_KM), radius))
 
 
-async def claim_pair(a: str, b: str) -> bool:
-    return bool(await claim_pair_script(keys=[WAITING_GEO_KEY], args=[a, b]))
+async def claim_pair(a: str, b: str, key: str = WAITING_GEO_KEY) -> bool:
+    return bool(await claim_pair_script(keys=[key], args=[a, b]))
 
 
 async def mark_recent(a: str, b: str):
@@ -281,13 +290,14 @@ async def mark_recent(a: str, b: str):
         await redis_client.expire(RECENT_PREFIX + user, RECENT_SKIP_TTL_SECONDS)
 
 
-async def find_match(user_id: str, lat: float, lon: float, radius_km: float, acc_km: float = 0.0) -> Optional[str]:
+async def find_match(user_id: str, lat: float, lon: float, radius_km: float, acc_km: float = 0.0,
+                     key: str = WAITING_GEO_KEY) -> Optional[str]:
     """Find a waiting user inside radius_km whose own radius also covers us
     (mutual match, not one-sided). Both radii get the pair's location slack, because a
     laptop's position is often off by several km and two devices on one desk can read
     as further apart than the radius."""
     candidates = await redis_client.geosearch(
-        WAITING_GEO_KEY,
+        key,
         longitude=lon,
         latitude=lat,
         radius=radius_km + TOLERANCE_CAP_KM,
@@ -317,13 +327,14 @@ async def find_match(user_id: str, lat: float, lon: float, radius_km: float, acc
 SNAPSHOT_MAX_CANDIDATES = 200
 
 
-async def pool_snapshot(user_id: str, lat: float, lon: float, radius_km: float, acc_km: float = 0.0) -> dict:
+async def pool_snapshot(user_id: str, lat: float, lon: float, radius_km: float, acc_km: float = 0.0,
+                        key: str = WAITING_GEO_KEY) -> dict:
     """Counts only, for the 'why haven't I been matched' message: how many other people are
     searching right now, and how many of those are inside this person's radius (with the same
     location slack the matching uses). Never positions."""
-    total = max(0, await redis_client.zcard(WAITING_GEO_KEY) - 1)
+    total = max(0, await redis_client.zcard(key) - 1)
     inside = await redis_client.geosearch(
-        WAITING_GEO_KEY, longitude=lon, latitude=lat, radius=radius_km + TOLERANCE_CAP_KM,
+        key, longitude=lon, latitude=lat, radius=radius_km + TOLERANCE_CAP_KM,
         unit="km", withdist=True,
     )
     recent = await redis_client.smembers(RECENT_PREFIX + user_id)
@@ -351,7 +362,38 @@ async def unpair(user_id: str) -> Optional[str]:
     await redis_client.delete(ROOM_PREFIX + user_id)
     if peer:
         await redis_client.delete(ROOM_PREFIX + peer)
+        end_call(user_id, peer)
     return peer
+
+
+def log_pilot(user_id: str, kind: str, secs: Optional[float] = None, n: Optional[int] = None) -> None:
+    """Pilot metrics: only for campus-verified people, never for the admin's own test browsers.
+    Runs in the background so a slow disk can never hold up a search or a call."""
+    ident = identities.get(user_id)
+    if not ident or not ident.get("campus") or ident.get("ignore") or not ident.get("account_id"):
+        return
+    task = asyncio.create_task(pilot.record(ident["account_id"], kind, secs, n))
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+
+def start_call(a: str, b: str) -> None:
+    now = time.time()
+    for user in (a, b):
+        if user in identities:
+            identities[user]["matched_at"] = now
+            identities[user]["chats"] = 0
+        log_pilot(user, "match")
+
+
+def end_call(a: str, b: str) -> None:
+    """Called from unpair, the one place every call ends, so each call is counted once per side."""
+    now = time.time()
+    for user in (a, b):
+        ident = identities.get(user)
+        started = ident.pop("matched_at", None) if ident else None
+        if started:
+            log_pilot(user, "call_end", secs=round(now - started, 1), n=ident.pop("chats", 0))
 
 
 async def send_to(user_id: str, payload: dict):
@@ -630,7 +672,24 @@ async def ws_session(websocket: WebSocket):
                 # chance to load or generate its stored client_id first.
                 client_id = str(msg.get("client_id") or "")[:128]
                 ip_hash = hash_ip(client_ip(websocket))
+
+                # Campus space: the signed-in account must have a verified email on a campus domain.
+                # Checked here, on the server, from the session cookie. Nothing the page sends counts.
+                campus_account = None
+                if msg.get("space") == "campus":
+                    campus_account = await accounts.current_account(websocket)
+                    if not campus_account:
+                        await send_to(user_id, {"type": "campus_required", "reason": "signin"})
+                        continue
+                    if not campus_account.get("campus"):
+                        await send_to(user_id, {"type": "campus_required", "reason": "domain"})
+                        continue
+                    client_id = "acct:" + campus_account["id"]   # bans and reports follow the account, not the browser
+                await remove_from_pool(user_id)   # in case this connection was waiting in the other pool
                 identities[user_id] = {"client_id": client_id, "ip_hash": ip_hash, "ignore": bool(msg.get("ignore"))}
+                if campus_account:
+                    identities[user_id].update(campus=True, account_id=campus_account["id"])
+                pool = pool_key_for(user_id)
 
                 if await is_banned(client_id, ip_hash):
                     await websocket.send_text(json.dumps({"type": "banned"}))
@@ -650,31 +709,33 @@ async def ws_session(websocket: WebSocket):
                 if not is_ignored(user_id):
                     await bump("searches")
                     await count_unique("searchers", client_id)
+                log_pilot(user_id, "search")
 
-                await redis_client.geoadd(WAITING_GEO_KEY, (lon, lat, user_id))
+                await redis_client.geoadd(pool, (lon, lat, user_id))
                 await redis_client.hset(
                     WAITING_META_PREFIX + user_id,
                     mapping={"radius_km": radius_km, "acc_km": acc_km, "joined_at": time.time()},
                 )
 
                 for _ in range(20):
-                    peer_id = await find_match(user_id, lat, lon, radius_km, acc_km)
+                    peer_id = await find_match(user_id, lat, lon, radius_km, acc_km, pool)
                     if not peer_id:
                         break  # nobody suitable right now, stay in the pool
-                    if await claim_pair(user_id, peer_id):
+                    if await claim_pair(user_id, peer_id, pool):
                         await pair_users(user_id, peer_id)
                         await count_match(user_id, peer_id)
+                        start_call(user_id, peer_id)
                         initiator = user_id < peer_id  # deterministic, both sides agree
                         await send_to(user_id, {"type": "matched", "peer_id": peer_id, "initiator": initiator})
                         await send_to(peer_id, {"type": "matched", "peer_id": user_id, "initiator": not initiator})
                         break
-                    if await redis_client.zscore(WAITING_GEO_KEY, user_id) is None:
+                    if await redis_client.zscore(pool, user_id) is None:
                         break  # someone else already paired us, they send the notifications
                     # otherwise that candidate was taken by someone else, look again
 
-                if await redis_client.zscore(WAITING_GEO_KEY, user_id) is not None:
+                if await redis_client.zscore(pool, user_id) is not None:
                     # still waiting: say how many others are searching, so the page can explain
-                    await send_to(user_id, {"type": "searching", **await pool_snapshot(user_id, lat, lon, radius_km, acc_km)})
+                    await send_to(user_id, {"type": "searching", **await pool_snapshot(user_id, lat, lon, radius_km, acc_km, pool)})
 
             elif mtype == "signal":
                 peer_id = await redis_client.get(ROOM_PREFIX + user_id)
@@ -691,6 +752,8 @@ async def ws_session(websocket: WebSocket):
                 text = text[:2000]
                 if await check_message(text):
                     await send_to(peer_id, {"type": "chat", "data": text})
+                    if user_id in identities:
+                        identities[user_id]["chats"] = identities[user_id].get("chats", 0) + 1
                     if not is_ignored(user_id):
                         await bump("chats")
                 else:
@@ -704,15 +767,17 @@ async def ws_session(websocket: WebSocket):
                 # whether people are actually getting video, not just getting matched.
                 if not is_ignored(user_id):
                     await bump("link_up" if msg.get("ok") else "link_failed")
+                log_pilot(user_id, "link_up" if msg.get("ok") else "link_failed")
 
             elif mtype == "where":
                 # the page asks again every so often while someone waits, so the message stays current
                 meta = await redis_client.hgetall(WAITING_META_PREFIX + user_id)
-                pos = await redis_client.geopos(WAITING_GEO_KEY, user_id)
+                where_pool = pool_key_for(user_id)
+                pos = await redis_client.geopos(where_pool, user_id)
                 if meta and pos and pos[0]:
                     lon, lat = pos[0]
                     snapshot = await pool_snapshot(
-                        user_id, lat, lon, float(meta.get("radius_km", MIN_RADIUS_KM)), meta_accuracy_km(meta)
+                        user_id, lat, lon, float(meta.get("radius_km", MIN_RADIUS_KM)), meta_accuracy_km(meta), where_pool
                     )
                     await send_to(user_id, {"type": "searching", **snapshot})
 
@@ -745,6 +810,7 @@ async def ws_session(websocket: WebSocket):
             elif mtype == "report":
                 peer_id = await redis_client.get(ROOM_PREFIX + user_id)
                 if peer_id:
+                    log_pilot(user_id, "report")
                     await bump("reports")
                     await record_report(
                         reported=identities.get(peer_id, {}),
@@ -1017,6 +1083,12 @@ async def admin_reach(days: int = 14):
     }
 
 
+@app.get("/admin/pilot", dependencies=[Depends(require_admin)])
+async def admin_pilot():
+    """Campus pilot numbers: weekly actives, connect rate, call length, week-one return."""
+    return await pilot.summary()
+
+
 @app.get("/admin/bans", dependencies=[Depends(require_admin)])
 async def admin_bans():
     return {
@@ -1074,5 +1146,6 @@ async def talk_redirect():
 import rooms  # noqa: E402
 
 rooms.install(app, sys.modules[__name__])
+pilot.install(app)
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")

@@ -26,6 +26,22 @@ DB_PATH = os.environ.get("DB_PATH", "data/nearhi.db")
 COOKIE_NAME = "nh_session"
 SESSION_DAYS = 30
 
+# Campus space: only people whose verified Google email is on one of these domains may use it.
+# Comma separated, for example "lpu.in". A subdomain of a listed domain also counts. Empty means
+# the campus space is switched off. CAMPUS_NAME is only the label shown on the page.
+CAMPUS_DOMAINS = [d.strip().lower().lstrip("@") for d in os.environ.get("CAMPUS_DOMAINS", "").split(",") if d.strip()]
+CAMPUS_NAME = os.environ.get("CAMPUS_NAME", "").strip()[:40]
+
+
+def is_campus_email(email: str) -> bool:
+    """True when the email's domain is a listed campus domain (or a subdomain of one). Callers must
+    only pass emails Google has marked verified; _verify_google rejects the rest at sign-in."""
+    email = (email or "").strip().lower()
+    if not CAMPUS_DOMAINS or email.count("@") != 1:
+        return False
+    domain = email.split("@", 1)[1]
+    return any(domain == d or domain.endswith("." + d) for d in CAMPUS_DOMAINS)
+
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
 RESERVED_NAMES = {
     "admin", "administrator", "moderator", "mod", "nearhi", "support", "staff", "owner",
@@ -135,19 +151,21 @@ async def current_account(conn: HTTPConnection) -> Optional[dict]:
     if not token or _db is None:
         return None
     row = await db(
-        "SELECT a.id, a.username, a.adult_confirmed_at FROM sessions s JOIN accounts a ON a.id = s.account_id "
+        "SELECT a.id, a.username, a.adult_confirmed_at, a.email FROM sessions s JOIN accounts a ON a.id = s.account_id "
         "WHERE s.token_hash = ? AND s.expires_at > ?",
         (_hash(token), time.time()),
         "one",
     )
     if not row:
         return None
-    return {"id": row["id"], "username": row["username"], "adult": bool(row["adult_confirmed_at"])}
+    return {"id": row["id"], "username": row["username"], "adult": bool(row["adult_confirmed_at"]),
+            "campus": is_campus_email(row["email"])}
 
 
 def public(account: dict) -> dict:
     return {"id": account["id"], "username": account["username"], "adult": account["adult"],
-            "needs_profile": not (account["username"] and account["adult"])}
+            "needs_profile": not (account["username"] and account["adult"]),
+            "campus": bool(account.get("campus"))}
 
 
 async def _start_session(request: Request, response: Response, account_id: str) -> None:
@@ -166,7 +184,8 @@ async def _start_session(request: Request, response: Response, account_id: str) 
 
 @router.get("/config")
 async def auth_config():
-    return {"google_client_id": GOOGLE_CLIENT_ID or None, "dev_login": DEV_LOGIN}
+    return {"google_client_id": GOOGLE_CLIENT_ID or None, "dev_login": DEV_LOGIN,
+            "campus": ({"name": CAMPUS_NAME or "campus"} if CAMPUS_DOMAINS else None)}
 
 
 @router.get("/me")
@@ -208,8 +227,9 @@ async def _sign_in(request: Request, response: Response, sub: str, email: str, n
             (account_id, sub, email, name, picture, time.time()),
         )
     await _start_session(request, response, account_id)
-    row = await db("SELECT id, username, adult_confirmed_at FROM accounts WHERE id = ?", (account_id,), "one")
-    return public({"id": row["id"], "username": row["username"], "adult": bool(row["adult_confirmed_at"])})
+    row = await db("SELECT id, username, adult_confirmed_at, email FROM accounts WHERE id = ?", (account_id,), "one")
+    return public({"id": row["id"], "username": row["username"], "adult": bool(row["adult_confirmed_at"]),
+                   "campus": is_campus_email(row["email"])})
 
 
 @router.post("/google")
@@ -358,5 +378,7 @@ def install(app, main_module) -> None:
         init_db()
         if not GOOGLE_CLIENT_ID and not DEV_LOGIN:
             print("WARNING: GOOGLE_CLIENT_ID is not set, so nobody can sign in to rooms.")
+        if CAMPUS_DOMAINS:
+            print("Campus space is on for: " + ", ".join(CAMPUS_DOMAINS))
         if DEV_LOGIN:
             print("WARNING: DEV_LOGIN=1, anyone can sign in without Google. Never use this on the live server.")

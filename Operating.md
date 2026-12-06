@@ -29,6 +29,9 @@ This is for whoever runs the site. If you just want to use NearHi, go to [nearhi
 | `MODERATION_URL` | No | OpenAI's endpoint | Only for testing: points screening at a stand-in server instead of OpenAI. |
 | `ALLOWED_ORIGINS` | No | `https://nearhi.in,https://www.nearhi.in` | Websites allowed to open a WebSocket to the server. Other sites are refused. `localhost` always works for testing. |
 | `MAX_WS_PER_IP` | No | `10` | How many live WebSocket connections one address may hold. |
+| `CAMPUS_DOMAINS` | No | unset | Switches on the campus space. Comma separated email domains, for example `lpu.in`. Only people signed in with a Google-verified email on one of these (or a subdomain) can search there. Unset, the campus option does not appear. |
+| `CAMPUS_NAME` | No | `campus` | Label on the page, for example `LPU`. |
+| `PILOT_SALT` | No | falls back to `BAN_SALT` | Secret behind the opaque person ids in the pilot metrics. Set it once and never change it, or week-one return breaks because everyone looks new. |
 | `CSP_ENFORCE` | No | unset | Set to `1` to enforce the Content-Security-Policy. Unset, it only reports problems in the browser console, so nothing can break. |
 
 With no relay provider set, `/ice-servers` just returns Google's public STUN server. That's enough for most home networks but will fail behind stricter NATs and some mobile carriers, so add a TURN provider before relying on this for real users. Check `/status` for `relay_configured`, and open `/ice-servers` to see the real list: you should see several `turn:` entries, not only one `stun:`. If a provider is set but unreachable (wrong key, outage), the server logs a warning once a minute and falls back to STUN so calls still work where they can.
@@ -58,6 +61,8 @@ The live site (https://nearhi.in) runs on one Linux server behind Cloudflare.
 | Restart the app | `sudo systemctl restart nearhi` |
 | Change a setting | `sudo nano /etc/nearhi.env`, then restart the app. A change only takes effect after a restart |
 | Check what is switched on | `curl -s http://127.0.0.1:8000/status` |
+
+**Not in git.** `static/models/` and `static/vendor/` are git-ignored on purpose (large downloads). A fresh clone or a new server will not have them, so copy both folders over by hand. `scripts/build-static.ps1` leaves them alone. Also note `static/` is rebuilt from `web/out`, so edits to the plain pages (`/talk/`, `/rooms/`) belong in `web/public/`, not only in `static/`.
 
 **Backups.** Redis holds the ban list and pending reports. Take a snapshot of the server's disk now and then. Everything else can be rebuilt.
 
@@ -93,6 +98,24 @@ Under the table, **Tagged links** and **Other websites** show where visitors cam
 How it works, and what it does not do: each public page sends one small note to `/hit`, and the server counts the browser's random ID through a Redis HyperLogLog, which keeps a count and cannot be read back, mixed with a secret that changes daily. No cookies, no third-party scripts, no stored IPs or IDs, and bots that run JavaScript are filtered out. Counts are kept for 180 days. Search engines and link previews never run the script, so they are not in the numbers.
 
 Your own testing is counted unless you press **Don't count my visits on this browser** on the admin page, which also keeps that browser's searches and messages out. Do that on every device you test with. The Privacy Policy describes this counting, so keep the two in step if you change either.
+
+## 🏫 Campus space and pilot numbers
+
+With `CAMPUS_DOMAINS` set, the Start page offers "Anyone" or "<CAMPUS_NAME> students only". Campus mode needs Google sign-in. The server checks the session cookie on every search and refuses anyone whose verified email is not on a listed domain. Campus people only ever match other campus people (a separate Redis pool), and bans and reports follow the account (`acct:<id>`), not the browser.
+
+**What is recorded, for campus searches only.** A table `pilot_events` in the accounts database (`data/nearhi.db`): time, an opaque person id (HMAC of the account id), the kind (`search`, `match`, `call_end`, `link_up`, `link_failed`, `report`), and two small numbers (call seconds, chat message count). No email, no chat text, no location, no IP. It is pseudonymous, not anonymous: whoever holds the accounts table and `PILOT_SALT` can map ids back. The Privacy Policy must say this before the pilot. Rows go when the account is deleted and after 180 days. Browsers marked "Don't count my visits" are never logged.
+
+**Reading the numbers.** `GET /admin/pilot` with `Authorization: Bearer <ADMIN_TOKEN>`. Definitions:
+
+| Number | Meaning |
+|---|---|
+| Weekly actives | Different people who started at least one search that week (weeks start Monday, in the `STATS_UTC_OFFSET_MINUTES` zone) |
+| Connect rate (people) | Of those people, the share who got at least one match |
+| Connect rate (searches) | Matches divided by searches. A skip starts a new search, so this runs lower |
+| Call length | Match until either side leaves. A real call is 60 seconds or more |
+| Week-one return | Of people whose first search was 7 or more days ago, the share who searched again within 7 days after their first day |
+
+Tests for all of this: `python -m pytest tests -q` (needs the `redis-server` binary; it starts its own on port 6391).
 
 ## 🔧 When two people don't connect
 
